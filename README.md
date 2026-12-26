@@ -33,6 +33,9 @@ The browser Rust core implements:
 - `--help` and `-h`.
 - `install`, `i`, and `add` for one or more named package requests. These use the DPM registry by default with npm fallback.
 - `npm --help`, plus `npm install`, `npm i`, and `npm add` against the public npm registry.
+- `npm install` / `npm i` with no package arguments, which installs `dependencies` and `devDependencies` from `package.json`, reusing `package-lock.json` entries that satisfy each range and resolving the rest.
+- `npm ci`, which installs only from an existing `package-lock.json` and fails on any divergence from `package.json`.
+- `npm run <script> [--if-present] [-- args...]`, `npm test`, and `npm start`, which return an execution plan (`sh -c` with the `pre`/`post` hooks chained, `cwd` set to the project, and `npm_lifecycle_event`/`npm_package_*` variables). The browser host must run the plan with `node_modules/.bin` on `PATH`; `npm run` with no script lists the available scripts.
 - `npm exec <command> [args...]`, which returns an execution plan for the browser host to run; DPM does not execute the process itself.
 
 Install supports `--registry <https-base-url>`, `--offline`, and `--frozen-lockfile`; direct DPM installs also support `--no-npm-fallback` and the `DPM_REGISTRY` execution-context variable. Root requests may use registry versions and tags, direct HTTPS `.tgz` URLs, `file:` directories or `.tgz` files, immutable `git+https` GitHub/GitLab commits, and `workspace:*` or `workspace:^` packages from array-form workspace declarations. The installer verifies and caches tarballs, safely extracts package files, installs registry dependencies in nested paths, resolves required and optional peers at the project root, writes lockfile metadata, and creates browser launchers for package bins.

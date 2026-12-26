@@ -29,6 +29,8 @@ pub struct ExecutionPlan {
     pub env: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdin: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1014,6 +1016,39 @@ async fn install_required_peers<H: HostCapabilities>(
 }
 
 #[async_recursion::async_recursion(?Send)]
+async fn write_bin_shims<H: HostCapabilities>(
+    transaction: &mut InstallTransaction<'_, H>,
+    cwd: &str,
+    name: &str,
+    version: &str,
+    package_dir: &str,
+    manifest: &Value,
+) -> Result<(), String> {
+    let Some(bin) = manifest.pointer("/bin") else {
+        return Ok(());
+    };
+    let bins: Vec<(String, String)> = match bin {
+        Value::String(path) => vec![(name.rsplit('/').next().unwrap_or(name).to_owned(), path.to_owned())],
+        Value::Object(entries) => {
+            let mut bins = Vec::new();
+            for (bin, path) in entries {
+                let Some(path) = path.as_str() else { return Err(format!("invalid bin metadata for {name}@{version}")); };
+                bins.push((bin.clone(), path.to_owned()));
+            }
+            bins
+        },
+        _ => return Err(format!("invalid bin metadata for {name}@{version}")),
+    };
+    for (bin, path) in bins {
+        let path = path.trim_start_matches("./");
+        if bin.is_empty() || bin == "." || bin == ".." || bin.contains(['/', '\\']) || bin.bytes().any(|byte| byte.is_ascii_control()) || path.split('/').any(|part| part.is_empty() || part == "." || part == "..") { return Err(format!("invalid bin metadata for {name}@{version}")); }
+        let shim = format!("#!/usr/bin/env node\nglobalThis.__duskBinTarget = {:?};\n", format!("{package_dir}/{path}"));
+        transaction.host.mkdir(&format!("{cwd}/node_modules/.bin")).await.map_err(|error| format!("cannot create bin directory: {error}"))?;
+        transaction.write(&format!("{cwd}/node_modules/.bin/{bin}"), &shim).await.map_err(|error| format!("cannot write bin shim: {error}"))?;
+    }
+    Ok(())
+}
+
 async fn install_package<H: HostCapabilities>(
     transaction: &mut InstallTransaction<'_, H>,
     project_dir: &str,
@@ -1116,6 +1151,7 @@ async fn install_package_inner<H: HostCapabilities>(
     cache_tarball(transaction.host, project_dir, &cache_integrity, &bytes).await?;
     transaction.host.mkdir(&directory).await?;
     extract_tarball(transaction, &bytes, &directory).await?;
+    write_bin_shims(transaction, project_dir, name, &version, &directory, &package).await?;
     let lock_path = directory
         .find("/node_modules/")
         .map(|index| &directory[index + 1..])
@@ -1337,6 +1373,7 @@ async fn install_locked_package<H: HostCapabilities>(
             .await?,
     )
     .map_err(|error| format!("invalid installed package manifest for {name}@{version}: {error}"))?;
+    write_bin_shims(transaction, cwd, name, version, directory, &manifest).await?;
     if let Some(dependencies) = manifest.get("dependencies").and_then(Value::as_object) {
         for dependency in dependencies.keys() {
             install_locked_package(
@@ -1397,7 +1434,9 @@ async fn install_from_lock<H: HostCapabilities>(
         }
     };
     let dependency = manifest
-        .pointer(&format!("/dependencies/{name}"))
+        .get("dependencies")
+        .and_then(|dependencies| dependencies.get(name))
+        .or_else(|| manifest.get("devDependencies").and_then(|dependencies| dependencies.get(name)))
         .and_then(Value::as_str);
     let valid_dependency = dependency
         .and_then(|range| npm_version_requirements(range).ok())
@@ -1449,6 +1488,7 @@ async fn install_one<H: HostCapabilities>(
     registry: &str,
     fallback_registry: Option<&str>,
     request: &str,
+    preserve_spec: bool,
 ) -> CommandResult {
     let mut root_package = match root_tarball_source(request, cwd) {
         Ok(Some(source)) => match load_root_tarball(host, source, cwd).await {
@@ -1510,6 +1550,7 @@ async fn install_one<H: HostCapabilities>(
             }
         }
     };
+    if !preserve_spec {
     manifest["dependencies"][&name] = Value::String(root_package.as_ref().map_or_else(
         || format!("^{version}"),
         |root| {
@@ -1520,6 +1561,7 @@ async fn install_one<H: HostCapabilities>(
             }
         },
     ));
+    }
     let package_dir = format!("{cwd}/node_modules/{name}");
     let lock_path = format!("{cwd}/package-lock.json");
     let mut lock = match host.exists(&lock_path).await {
@@ -1627,27 +1669,7 @@ async fn install_one<H: HostCapabilities>(
         };
         let scripts_warning = installed_manifest.pointer("/scripts").and_then(Value::as_object).is_some_and(|scripts| !scripts.is_empty())
             .then(|| format!("dpm npm: lifecycle scripts for {name}@{version} were not run (scripts are disabled)\n"));
-        if let Some(bin) = installed_manifest.pointer("/bin") {
-        let bins: Vec<(String, String)> = match bin {
-            Value::String(path) => vec![(name.rsplit('/').next().unwrap_or(&name).to_owned(), path.to_owned())],
-            Value::Object(entries) => {
-                let mut bins = Vec::new();
-                for (bin, path) in entries {
-                    let Some(path) = path.as_str() else { return Err(format!("invalid bin metadata for {name}@{version}")); };
-                    bins.push((bin.clone(), path.to_owned()));
-                }
-                bins
-            },
-            _ => return Err(format!("invalid bin metadata for {name}@{version}")),
-        };
-        for (bin, path) in bins {
-            let path = path.trim_start_matches("./");
-            if bin.is_empty() || bin == "." || bin == ".." || bin.contains(['/', '\\']) || bin.bytes().any(|byte| byte.is_ascii_control()) || path.split('/').any(|part| part.is_empty() || part == "." || part == "..") { return Err(format!("invalid bin metadata for {name}@{version}")); }
-            let shim = format!("#!/usr/bin/env node\nglobalThis.__duskBinTarget = {:?};\n", format!("{package_dir}/{path}"));
-            host.mkdir(&format!("{cwd}/node_modules/.bin")).await.map_err(|error| format!("cannot create bin directory: {error}"))?;
-            transaction.write(&format!("{cwd}/node_modules/.bin/{bin}"), &shim).await.map_err(|error| format!("cannot write bin shim: {error}"))?;
-        }
-        }
+        write_bin_shims(&mut transaction, cwd, &name, &version, &package_dir, &installed_manifest).await?;
         let writes = vec![
             (manifest_path, serde_json::to_string_pretty(&manifest).unwrap() + "\n"),
             (lock_path, serde_json::to_string_pretty(&lock).unwrap() + "\n"),
@@ -1702,7 +1724,7 @@ async fn install_many<H: HostCapabilities>(
         let result = if frozen || (offline && !local_source) {
             install_from_lock(&batch, cwd, request, frozen).await
         } else {
-            install_one(&batch, cwd, registry, fallback_registry, request).await
+            install_one(&batch, cwd, registry, fallback_registry, request, false).await
         };
         if result.status != 0 {
             batch.rollback().await;
@@ -1713,6 +1735,199 @@ async fn install_many<H: HostCapabilities>(
     }
 
     CommandResult { status: 0, stdout, stderr, plan: None }
+}
+
+fn lock_satisfies(lock: &Value, name: &str, range: &str) -> bool {
+    let Some(version) = lock
+        .get("packages")
+        .and_then(|packages| packages.get(format!("node_modules/{name}")))
+        .and_then(|entry| entry.get("version"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    npm_version_requirements(range).is_ok_and(|requirements| {
+        Version::parse(version).is_ok_and(|version| requirements.iter().any(|requirement| requirement.matches(&version)))
+    })
+}
+
+async fn install_project<H: HostCapabilities>(
+    host: &H,
+    cwd: &str,
+    registry: &str,
+    fallback_registry: Option<&str>,
+    offline: bool,
+    frozen: bool,
+) -> CommandResult {
+    let manifest_path = format!("{cwd}/package.json");
+    let manifest: Value = match host
+        .read(&manifest_path)
+        .await
+        .and_then(|body| serde_json::from_str(&body).map_err(|error| error.to_string()))
+    {
+        Ok(manifest) => manifest,
+        Err(error) => return failure(format!("cannot read {manifest_path}: {error}")),
+    };
+    if !manifest.is_object() {
+        return failure(format!("invalid {manifest_path}: expected JSON object"));
+    }
+    let lock_path = format!("{cwd}/package-lock.json");
+    let lock_body = host.read(&lock_path).await.ok();
+    if frozen && lock_body.is_none() {
+        return failure("npm ci can only install with an existing package-lock.json");
+    }
+    let lock: Value = lock_body
+        .and_then(|body| serde_json::from_str(&body).ok())
+        .unwrap_or(Value::Null);
+    let mut dependencies = std::collections::BTreeMap::new();
+    for field in ["dependencies", "devDependencies"] {
+        if let Some(entries) = manifest.get(field) {
+            let Some(entries) = entries.as_object() else {
+                return failure(format!("invalid {manifest_path}: {field} must be an object"));
+            };
+            for (name, range) in entries {
+                let Some(range) = range.as_str() else {
+                    return failure(format!("invalid {manifest_path}: {field}.{name} must be a string"));
+                };
+                dependencies.insert(name.clone(), range.to_owned());
+            }
+        }
+    }
+    let batch = BatchHost::new(host);
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    for (name, range) in &dependencies {
+        if !valid_package_name(name) {
+            batch.rollback().await;
+            return failure(format!("invalid package name: {name}"));
+        }
+        let local = range.starts_with("file:") || range.starts_with("https://") || range.starts_with("git+");
+        let satisfied = lock_satisfies(&lock, name, range);
+        let result = if frozen || satisfied {
+            install_from_lock(&batch, cwd, name, frozen).await
+        } else if offline && !local {
+            failure(format!("offline cache miss for {name}@{range}: lockfile does not satisfy package.json"))
+        } else {
+            let spec = if local { range.clone() } else { format!("{name}@{range}") };
+            install_one(&batch, cwd, registry, fallback_registry, &spec, true).await
+        };
+        if result.status != 0 {
+            batch.rollback().await;
+            return result;
+        }
+        stdout.push_str(&result.stdout);
+        stderr.push_str(&result.stderr);
+    }
+    CommandResult { status: 0, stdout, stderr, plan: None }
+}
+
+fn shell_quote(argument: &str) -> String {
+    if !argument.is_empty()
+        && argument
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'@' | b'%' | b'+' | b','))
+    {
+        argument.to_owned()
+    } else {
+        format!("'{}'", argument.replace('\'', "'\\''"))
+    }
+}
+
+async fn run_script<H: HostCapabilities>(
+    host: &H,
+    cwd: &str,
+    context: &ExecutionContext,
+    args: &[String],
+) -> CommandResult {
+    let mut if_present = false;
+    let mut script: Option<&str> = None;
+    let mut extra: Vec<String> = Vec::new();
+    let mut delimiter_seen = false;
+    for arg in args {
+        if script.is_none() {
+            if arg == "--if-present" {
+                if_present = true;
+            } else if arg.starts_with("--") {
+                continue;
+            } else {
+                script = Some(arg);
+            }
+        } else if arg == "--" && !delimiter_seen && extra.is_empty() {
+            delimiter_seen = true;
+        } else {
+            extra.push(arg.clone());
+        }
+    }
+    let manifest_path = format!("{cwd}/package.json");
+    let manifest: Value = match host
+        .read(&manifest_path)
+        .await
+        .and_then(|body| serde_json::from_str(&body).map_err(|error| error.to_string()))
+    {
+        Ok(manifest) => manifest,
+        Err(error) => return failure(format!("cannot read {manifest_path}: {error}")),
+    };
+    let scripts = manifest.get("scripts").and_then(Value::as_object);
+    let Some(script) = script else {
+        let package = manifest.get("name").and_then(Value::as_str).unwrap_or("");
+        let mut stdout = String::new();
+        if let Some(scripts) = scripts.filter(|scripts| !scripts.is_empty()) {
+            stdout.push_str(&format!("Scripts available in {package}:\n"));
+            for (name, command) in scripts {
+                stdout.push_str(&format!("  {name}\n    {}\n", command.as_str().unwrap_or("")));
+            }
+        }
+        let _ = host.stdout(&stdout).await;
+        return CommandResult { status: 0, stdout, stderr: String::new(), plan: None };
+    };
+    let Some(command) = scripts.and_then(|scripts| scripts.get(script)).and_then(Value::as_str) else {
+        if if_present {
+            return CommandResult { status: 0, stdout: String::new(), stderr: String::new(), plan: None };
+        }
+        return failure(format!("Missing script: \"{script}\"\n\nTo see a list of scripts, run:\n  npm run\n"));
+    };
+    let mut parts = Vec::new();
+    for hook in [format!("pre{script}"), script.to_owned(), format!("post{script}")] {
+        let Some(body) = scripts.and_then(|scripts| scripts.get(&hook)).and_then(Value::as_str) else {
+            continue;
+        };
+        if hook == script {
+            let mut body = body.to_owned();
+            for argument in &extra {
+                body.push(' ');
+                body.push_str(&shell_quote(argument));
+            }
+            parts.push(body);
+        } else {
+            parts.push(body.to_owned());
+        }
+    }
+    let line = if parts.len() == 1 {
+        parts.remove(0)
+    } else {
+        parts.iter().map(|part| format!("({part})")).collect::<Vec<_>>().join(" && ")
+    };
+    let mut env = context.env.clone();
+    env.insert("npm_lifecycle_event".to_owned(), script.to_owned());
+    env.insert("npm_lifecycle_script".to_owned(), command.to_owned());
+    if let Some(name) = manifest.get("name").and_then(Value::as_str) {
+        env.insert("npm_package_name".to_owned(), name.to_owned());
+    }
+    if let Some(version) = manifest.get("version").and_then(Value::as_str) {
+        env.insert("npm_package_version".to_owned(), version.to_owned());
+    }
+    CommandResult {
+        status: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+        plan: Some(ExecutionPlan {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), line],
+            env,
+            stdin: context.stdin.clone(),
+            cwd: Some(cwd.to_owned()),
+        }),
+    }
 }
 
 pub async fn npm_command<H: HostCapabilities>(
@@ -1744,10 +1959,20 @@ async fn npm_command_with_context<H: HostCapabilities>(
         let _ = host.stdout(&result.stdout).await;
         return result;
     }
+    if args.first().is_some_and(|arg| arg == "run" || arg == "run-script") {
+        return run_script(host, cwd, context, &args[1..]).await;
+    }
+    if args.first().is_some_and(|arg| arg == "test" || arg == "t" || arg == "tst") {
+        return run_script(host, cwd, context, &["test".to_owned()].into_iter().chain(args[1..].iter().cloned()).collect::<Vec<_>>()).await;
+    }
+    if args.first().is_some_and(|arg| arg == "start") {
+        return run_script(host, cwd, context, &["start".to_owned()].into_iter().chain(args[1..].iter().cloned()).collect::<Vec<_>>()).await;
+    }
     if args
         .first()
-        .is_some_and(|arg| arg == "install" || arg == "i" || arg == "add")
+        .is_some_and(|arg| arg == "install" || arg == "i" || arg == "add" || arg == "ci")
     {
+        let clean_install = args[0] == "ci";
         let mut registry = if use_dpm_registry {
             context
                 .env
@@ -1759,8 +1984,8 @@ async fn npm_command_with_context<H: HostCapabilities>(
         };
         let mut requests = Vec::new();
         let mut offline = false;
-        let mut frozen = false;
         let mut npm_fallback = use_dpm_registry;
+        let mut frozen = clean_install;
         let mut index = 1;
         while index < args.len() {
             if args[index] == "--registry" {
@@ -1783,8 +2008,29 @@ async fn npm_command_with_context<H: HostCapabilities>(
                 index += 1;
             }
         }
+        if clean_install && !requests.is_empty() {
+            return failure("npm ci does not accept package arguments");
+        }
+        if requests.is_empty() && !clean_install && args[0] == "add" {
+            return failure("add requires a package name");
+        }
         if requests.is_empty() {
-            return failure("install requires a package name");
+            let registry = if frozen {
+                registry
+            } else {
+                match registry_base(registry) {
+                    Ok(registry) => registry,
+                    Err(error) => return failure(error),
+                }
+            };
+            return install_project(
+                host,
+                cwd,
+                registry,
+                npm_fallback.then_some(NPM_REGISTRY),
+                offline,
+                frozen,
+            ).await;
         }
         let needs_registry = !frozen && (!offline || requests.iter().any(|request| matches!(
             root_tarball_source(request, cwd),
@@ -1821,6 +2067,7 @@ async fn npm_command_with_context<H: HostCapabilities>(
                 args: args[2..].to_vec(),
                 env: context.env.clone(),
                 stdin: context.stdin.clone(),
+                cwd: None,
             }),
         };
     }
@@ -2802,5 +3049,110 @@ mod tests {
                 .keys()
                 .any(|path| path.starts_with("/project/.dpm-cache/"))
         );
+    }
+
+    fn project_files(files: &[(&str, &str)]) -> FailingHost {
+        FailingHost {
+            files: RefCell::new(
+                files
+                    .iter()
+                    .map(|(path, body)| ((*path).to_owned(), (*body).to_owned()))
+                    .collect(),
+            ),
+            writes: RefCell::new(Vec::new()),
+            fetches: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn project_install_then_ci_reuses_the_lockfile_offline() {
+        let tarball = tarball(&[("package.json", r#"{"name":"chalk","version":"1.0.0","bin":{"chalk":"cli.js"}}"#), ("cli.js", "")]);
+        let manifest = "{\"name\":\"app\",\"devDependencies\":{\"chalk\":\"^1.0.0\"}}\n";
+        let host = cache_host(manifest, tarball);
+
+        let install = futures::executor::block_on(npm_command(&["install".to_owned()], &host, "/project"));
+        assert_eq!(install.status, 0, "{}", install.stderr);
+        let rewritten: Value = serde_json::from_str(&host.files.borrow()["/project/package.json"]).unwrap();
+        assert_eq!(rewritten, serde_json::from_str::<Value>(manifest).unwrap());
+        assert!(futures::executor::block_on(host.exists("/project/node_modules/chalk/package.json")).unwrap());
+        assert!(futures::executor::block_on(host.exists("/project/node_modules/.bin/chalk")).unwrap());
+
+        *host.network_enabled.borrow_mut() = false;
+        futures::executor::block_on(host.remove("/project/node_modules/chalk/package.json")).unwrap();
+        let ci = futures::executor::block_on(npm_command(&["ci".to_owned()], &host, "/project"));
+        assert_eq!(ci.status, 0, "{}", ci.stderr);
+        assert!(futures::executor::block_on(host.exists("/project/node_modules/chalk/package.json")).unwrap());
+        let rewritten: Value = serde_json::from_str(&host.files.borrow()["/project/package.json"]).unwrap();
+        assert_eq!(rewritten, serde_json::from_str::<Value>(manifest).unwrap());
+    }
+
+    #[test]
+    fn ci_requires_an_existing_lockfile_and_rejects_package_arguments() {
+        let host = project_files(&[("/project/package.json", "{\"name\":\"app\",\"dependencies\":{\"chalk\":\"^1.0.0\"}}")]);
+        let result = futures::executor::block_on(npm_command(&["ci".to_owned()], &host, "/project"));
+        assert_eq!(result.status, 1);
+        assert!(result.stderr.contains("package-lock.json"), "{}", result.stderr);
+
+        let result = futures::executor::block_on(npm_command(&["ci".to_owned(), "chalk".to_owned()], &host, "/project"));
+        assert_eq!(result.status, 1);
+        assert!(result.stderr.contains("does not accept package arguments"), "{}", result.stderr);
+    }
+
+    #[test]
+    fn npm_run_returns_the_package_script_as_a_plan_in_the_project() {
+        let host = project_files(&[("/project/package.json", "{\"name\":\"app\",\"version\":\"1.2.3\",\"scripts\":{\"build\":\"echo hi\"}}")]);
+        let result = futures::executor::block_on(npm_command(&["run".to_owned(), "build".to_owned()], &host, "/project"));
+
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        let plan = result.plan.expect("npm run should return an execution plan");
+        assert_eq!(plan.command, "sh");
+        assert_eq!(plan.args, ["-c", "echo hi"]);
+        assert_eq!(plan.cwd.as_deref(), Some("/project"));
+        assert_eq!(plan.env["npm_lifecycle_event"], "build");
+        assert_eq!(plan.env["npm_lifecycle_script"], "echo hi");
+        assert_eq!(plan.env["npm_package_name"], "app");
+        assert_eq!(plan.env["npm_package_version"], "1.2.3");
+    }
+
+    #[test]
+    fn npm_run_runs_pre_and_post_hooks_and_appends_quoted_arguments() {
+        let host = project_files(&[("/project/package.json", "{\"name\":\"app\",\"scripts\":{\"prebuild\":\"echo pre\",\"build\":\"echo build\",\"postbuild\":\"echo post\"}}")]);
+        let result = futures::executor::block_on(npm_command(
+            &["run".to_owned(), "build".to_owned(), "--".to_owned(), "a b".to_owned(), "--flag".to_owned()],
+            &host,
+            "/project",
+        ));
+
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        assert_eq!(
+            result.plan.expect("plan").args[1],
+            "(echo pre) && (echo build 'a b' --flag) && (echo post)"
+        );
+    }
+
+    #[test]
+    fn npm_run_reports_missing_scripts_and_honours_if_present() {
+        let host = project_files(&[("/project/package.json", "{\"name\":\"app\",\"scripts\":{\"test\":\"echo t\"}}")]);
+        let missing = futures::executor::block_on(npm_command(&["run".to_owned(), "lint".to_owned()], &host, "/project"));
+        assert_eq!(missing.status, 1);
+        assert!(missing.stderr.contains("Missing script: \"lint\""), "{}", missing.stderr);
+        assert!(missing.plan.is_none());
+
+        let optional = futures::executor::block_on(npm_command(
+            &["run".to_owned(), "--if-present".to_owned(), "lint".to_owned()],
+            &host,
+            "/project",
+        ));
+        assert_eq!(optional.status, 0);
+        assert!(optional.plan.is_none());
+    }
+
+    #[test]
+    fn npm_test_and_start_are_shortcuts_for_run() {
+        let host = project_files(&[("/project/package.json", "{\"name\":\"app\",\"scripts\":{\"test\":\"echo t\",\"start\":\"echo s\"}}")]);
+        let test = futures::executor::block_on(npm_command(&["test".to_owned(), "--watch".to_owned()], &host, "/project"));
+        assert_eq!(test.plan.expect("test plan").args[1], "echo t --watch");
+        let start = futures::executor::block_on(npm_command(&["start".to_owned()], &host, "/project"));
+        assert_eq!(start.plan.expect("start plan").args[1], "echo s");
     }
 }
