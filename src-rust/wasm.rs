@@ -22,7 +22,17 @@ impl JsHost {
 }
 
 fn js_error(error: JsValue) -> String {
-    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+    if let Some(message) = error.as_string() {
+        return message;
+    }
+    if let Some(message) = Reflect::get(&error, &JsValue::from_str("message"))
+        .ok()
+        .and_then(|message| message.as_string())
+        .filter(|message| !message.is_empty())
+    {
+        return message;
+    }
+    format!("{error:?}")
 }
 
 #[async_trait(?Send)]

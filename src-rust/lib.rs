@@ -1086,6 +1086,8 @@ async fn install_package_inner<H: HostCapabilities>(
     lock: &mut Value,
     active: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
+    let spec = requested.map_or_else(|| name.to_owned(), |range| format!("{name}@{range}"));
+    progress(transaction.host, &format!("resolving {spec}")).await;
     let (version, package) =
         resolve_registry_package(transaction.host, registry, fallback_registry, name, requested).await?;
     let identity = format!("{name}@{version}");
@@ -1130,6 +1132,7 @@ async fn install_package_inner<H: HostCapabilities>(
         .fetch_bytes(tarball)
         .await
         .map_err(|error| format!("cannot download {name}@{version}: {error}"))?;
+    progress(transaction.host, &format!("fetched {name}@{version}")).await;
     if let Some(integrity) = dist.pointer("/integrity").and_then(Value::as_str) {
         if !sri_matches(&bytes, integrity) {
             return Err(format!("integrity mismatch for {name}@{version}"));
@@ -1195,6 +1198,39 @@ async fn install_package_inner<H: HostCapabilities>(
     }
     active.remove(&identity);
     Ok(())
+}
+
+async fn progress<H: HostCapabilities>(host: &H, line: &str) {
+    let _ = host.stderr(&format!("{line}\n")).await;
+}
+
+async fn lock_package_keys<H: HostCapabilities>(host: &H, cwd: &str) -> std::collections::BTreeSet<String> {
+    host.read(&format!("{cwd}/package-lock.json"))
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .and_then(|lock| {
+            lock.get("packages").and_then(Value::as_object).map(|packages| {
+                packages.keys().filter(|key| !key.is_empty()).cloned().collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+async fn report_summary<H: HostCapabilities>(
+    host: &H,
+    cwd: &str,
+    before: &std::collections::BTreeSet<String>,
+    frozen: bool,
+) {
+    let after = lock_package_keys(host, cwd).await;
+    let added = if frozen { after.len() } else { after.difference(before).count() };
+    let line = match added {
+        0 => "up to date".to_owned(),
+        1 => "added 1 package".to_owned(),
+        count => format!("added {count} packages"),
+    };
+    progress(host, &line).await;
 }
 
 fn failure(message: impl Into<String>) -> CommandResult {
@@ -1364,6 +1400,7 @@ async fn install_locked_package<H: HostCapabilities>(
             format!("frozen lockfile divergence: missing integrity for {name}@{version}")
         })?;
     let bytes = read_cached_tarball(transaction.host, cwd, integrity, name, version).await?;
+    progress(transaction.host, &format!("restored {name}@{version}")).await;
     transaction.host.mkdir(directory).await?;
     extract_tarball(transaction, &bytes, directory).await?;
     let manifest: Value = serde_json::from_str(
@@ -1712,6 +1749,7 @@ async fn install_many<H: HostCapabilities>(
     offline: bool,
     frozen: bool,
 ) -> CommandResult {
+    let before = lock_package_keys(host, cwd).await;
     let batch = BatchHost::new(host);
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -1734,6 +1772,7 @@ async fn install_many<H: HostCapabilities>(
         stderr.push_str(&result.stderr);
     }
 
+    report_summary(host, cwd, &before, frozen).await;
     CommandResult { status: 0, stdout, stderr, plan: None }
 }
 
@@ -1793,6 +1832,7 @@ async fn install_project<H: HostCapabilities>(
             }
         }
     }
+    let before = lock_package_keys(host, cwd).await;
     let batch = BatchHost::new(host);
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -1803,12 +1843,17 @@ async fn install_project<H: HostCapabilities>(
         }
         let local = range.starts_with("file:") || range.starts_with("https://") || range.starts_with("git+");
         let satisfied = lock_satisfies(&lock, name, range);
+        let spec = if local { range.clone() } else { format!("{name}@{range}") };
         let result = if frozen || satisfied {
-            install_from_lock(&batch, cwd, name, frozen).await
+            let locked = install_from_lock(&batch, cwd, name, frozen).await;
+            if locked.status == 0 || frozen || offline {
+                locked
+            } else {
+                install_one(&batch, cwd, registry, fallback_registry, &spec, true).await
+            }
         } else if offline && !local {
             failure(format!("offline cache miss for {name}@{range}: lockfile does not satisfy package.json"))
         } else {
-            let spec = if local { range.clone() } else { format!("{name}@{range}") };
             install_one(&batch, cwd, registry, fallback_registry, &spec, true).await
         };
         if result.status != 0 {
@@ -1818,6 +1863,7 @@ async fn install_project<H: HostCapabilities>(
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
     }
+    report_summary(host, cwd, &before, frozen).await;
     CommandResult { status: 0, stdout, stderr, plan: None }
 }
 
@@ -2002,6 +2048,11 @@ async fn npm_command_with_context<H: HostCapabilities>(
                 index += 1;
             } else if args[index] == "--no-npm-fallback" {
                 npm_fallback = false;
+                index += 1;
+            } else if let Some(value) = args[index].strip_prefix("--registry=") {
+                registry = value;
+                index += 1;
+            } else if args[index].starts_with('-') {
                 index += 1;
             } else {
                 requests.push(args[index].clone());
@@ -2517,6 +2568,7 @@ mod tests {
         files: RefCell<BTreeMap<String, String>>,
         packuments: BTreeMap<String, String>,
         tarballs: BTreeMap<String, Vec<u8>>,
+        progress: RefCell<Vec<String>>,
     }
 
     #[async_trait(?Send)]
@@ -2573,13 +2625,13 @@ mod tests {
         async fn stdout(&self, _: &str) -> Result<(), String> {
             Ok(())
         }
-        async fn stderr(&self, _: &str) -> Result<(), String> {
+        async fn stderr(&self, content: &str) -> Result<(), String> {
+            self.progress.borrow_mut().push(content.to_owned());
             Ok(())
         }
     }
 
-    #[test]
-    fn installs_transitive_dependencies_under_their_parent_without_promoting_them() {
+    fn nested_dependency_host() -> NestedDependencyHost {
         let parent_tarball = tarball(&[("package.json", r#"{"name":"parent","version":"1.0.0"}"#)]);
         let child_tarball = tarball(&[("package.json", r#"{"name":"child","version":"1.0.0"}"#)]);
         let package = |name: &str, dependencies: Value, tarball: &[u8]| {
@@ -2597,7 +2649,7 @@ mod tests {
             })
             .to_string()
         };
-        let host = NestedDependencyHost {
+        NestedDependencyHost {
             files: RefCell::new(BTreeMap::from([(
                 "/project/package.json".to_owned(),
                 r#"{"name":"app"}"#.to_owned(),
@@ -2619,7 +2671,13 @@ mod tests {
                 ),
                 ("https://registry.test/child.tgz".to_owned(), child_tarball),
             ]),
-        };
+            progress: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn installs_transitive_dependencies_under_their_parent_without_promoting_them() {
+        let host = nested_dependency_host();
 
         let result = futures::executor::block_on(npm_command(
             &["install".to_owned(), "parent".to_owned()],
@@ -2638,6 +2696,32 @@ mod tests {
                 .files
                 .borrow()
                 .contains_key("/project/node_modules/child/package.json")
+        );
+    }
+
+    #[test]
+    fn reports_npm_like_progress_on_stderr_without_changing_the_result() {
+        let host = nested_dependency_host();
+
+        let result = futures::executor::block_on(npm_command(
+            &["install".to_owned(), "parent".to_owned()],
+            &host,
+            "/project",
+        ));
+
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        assert_eq!(result.stderr, "");
+        assert_eq!(result.stdout, "installed parent@1.0.0\n");
+        let progress = host.progress.borrow();
+        assert_eq!(
+            *progress,
+            [
+                "resolving parent@1.0.0\n",
+                "fetched parent@1.0.0\n",
+                "resolving child@^1.0.0\n",
+                "fetched child@1.0.0\n",
+                "added 2 packages\n",
+            ]
         );
     }
 
