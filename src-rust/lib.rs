@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::{Sha256, Sha512};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::rc::Rc;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -41,7 +44,7 @@ pub struct ExecutionContext {
     pub stdin: Option<Vec<u8>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct HttpResponse {
     pub status: u16,
     #[serde(rename = "statusText")]
@@ -82,6 +85,15 @@ pub trait HostCapabilities {
     }
     async fn stdout(&self, content: &str) -> Result<(), String>;
     async fn stderr(&self, content: &str) -> Result<(), String>;
+    async fn status(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn finish_status(&self, line: &str) -> Result<(), String> {
+        self.stderr(&format!("{line}\n")).await
+    }
+    fn now_ms(&self) -> Option<f64> {
+        None
+    }
 }
 
 fn sri_matches(bytes: &[u8], integrity: &str) -> bool {
@@ -165,40 +177,47 @@ fn archive_path(path: &std::path::Path, expected_root: Option<&str>) -> Result<S
     Ok(output.join("/"))
 }
 
+// Methods take &self so that concurrent extraction can share one transaction. Each
+// path is snapshotted once, before its first write, and the snapshot is recorded
+// only if no earlier snapshot exists, so rollback restores the original content.
 struct InstallTransaction<'a, H: HostCapabilities> {
     host: &'a H,
-    snapshots: Vec<MetadataSnapshot>,
+    snapshots: RefCell<Vec<MetadataSnapshot>>,
 }
 
 impl<'a, H: HostCapabilities> InstallTransaction<'a, H> {
     fn new(host: &'a H) -> Self {
         Self {
             host,
-            snapshots: Vec::new(),
+            snapshots: RefCell::new(Vec::new()),
         }
     }
 
-    async fn snapshot(&mut self, path: &str) -> Result<(), String> {
-        if self.snapshots.iter().any(|snapshot| snapshot.path == path) {
+    async fn snapshot(&self, path: &str) -> Result<(), String> {
+        if self.snapshots.borrow().iter().any(|snapshot| snapshot.path == path) {
             return Ok(());
         }
-        self.snapshots
-            .push(snapshot(self.host, path.to_owned()).await?);
+        let snapshot = snapshot(self.host, path.to_owned()).await?;
+        let mut snapshots = self.snapshots.borrow_mut();
+        if !snapshots.iter().any(|existing| existing.path == path) {
+            snapshots.push(snapshot);
+        }
         Ok(())
     }
 
-    async fn write(&mut self, path: &str, content: &str) -> Result<(), String> {
+    async fn write(&self, path: &str, content: &str) -> Result<(), String> {
         self.snapshot(path).await?;
         self.host.atomic_write(path, content).await
     }
 
-    async fn write_bytes(&mut self, path: &str, content: &[u8]) -> Result<(), String> {
+    async fn write_bytes(&self, path: &str, content: &[u8]) -> Result<(), String> {
         self.snapshot(path).await?;
         self.host.atomic_write_bytes(path, content).await
     }
 
-    async fn rollback(&mut self) {
-        for snapshot in self.snapshots.iter().rev() {
+    async fn rollback(&self) {
+        let snapshots = std::mem::take(&mut *self.snapshots.borrow_mut());
+        for snapshot in snapshots.iter().rev() {
             match &snapshot.content {
                 Some(content) => {
                     let _ = self.host.atomic_write(&snapshot.path, content).await;
@@ -214,16 +233,56 @@ impl<'a, H: HostCapabilities> InstallTransaction<'a, H> {
 // A command may install several roots. Keep one host-level undo log around the
 // existing per-package transactions so an error in a later root restores every
 // file touched by the command.
+const SPINNER_FRAMES: [char; 4] = ['/', '-', '\\', '|'];
+
+struct Spinner {
+    frame: usize,
+    width: usize,
+}
+
 struct BatchHost<'a, H: HostCapabilities> {
     host: &'a H,
-    snapshots: std::cell::RefCell<std::collections::BTreeMap<String, Option<Vec<u8>>>>,
+    snapshots: RefCell<BTreeMap<String, Option<Vec<u8>>>>,
+    spinner: RefCell<Spinner>,
+    started: Option<f64>,
 }
 
 impl<'a, H: HostCapabilities> BatchHost<'a, H> {
     fn new(host: &'a H) -> Self {
         Self {
             host,
-            snapshots: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            snapshots: RefCell::new(BTreeMap::new()),
+            spinner: RefCell::new(Spinner { frame: 0, width: 0 }),
+            started: host.now_ms(),
+        }
+    }
+
+    fn elapsed_label(&self) -> String {
+        match (self.started, self.host.now_ms()) {
+            (Some(started), Some(now)) => format!(" in {}s", ((now - started) / 1000.0).round() as u64),
+            _ => String::new(),
+        }
+    }
+
+    // Rewrites the single status line in place. `\r` returns to the start of the line,
+    // and trailing spaces erase whatever a longer previous line left behind.
+    async fn draw(&self, text: &str, newline: bool) -> Result<(), String> {
+        let len = text.chars().count();
+        let padding = {
+            let mut spinner = self.spinner.borrow_mut();
+            let padding = spinner.width.saturating_sub(len);
+            spinner.width = if newline { 0 } else { len };
+            padding
+        };
+        let end = if newline { "\n" } else { "" };
+        self.host.stderr(&format!("\r{text}{}{end}", " ".repeat(padding))).await
+    }
+
+    async fn clear_status(&self) {
+        let width = self.spinner.borrow().width;
+        if width > 0 {
+            let _ = self.host.stderr(&format!("\r{}\r", " ".repeat(width))).await;
+            self.spinner.borrow_mut().width = 0;
         }
     }
 
@@ -239,7 +298,7 @@ impl<'a, H: HostCapabilities> BatchHost<'a, H> {
         } else {
             None
         };
-        self.snapshots.borrow_mut().insert(path.to_owned(), content);
+        self.snapshots.borrow_mut().entry(path.to_owned()).or_insert(content);
         Ok(())
     }
 
@@ -282,6 +341,20 @@ impl<H: HostCapabilities> HostCapabilities for BatchHost<'_, H> {
     }
     async fn stdout(&self, content: &str) -> Result<(), String> { self.host.stdout(content).await }
     async fn stderr(&self, content: &str) -> Result<(), String> { self.host.stderr(content).await }
+    async fn status(&self, line: &str) -> Result<(), String> {
+        let done = !(line.starts_with("resolving") || line.starts_with("fetching"));
+        let frame = {
+            let mut spinner = self.spinner.borrow_mut();
+            if done {
+                spinner.frame = spinner.frame.wrapping_add(1);
+            }
+            SPINNER_FRAMES[spinner.frame % SPINNER_FRAMES.len()]
+        };
+        self.draw(&format!("[ {frame} ] reify: {line}"), false).await
+    }
+    async fn finish_status(&self, line: &str) -> Result<(), String> {
+        self.draw(line, true).await
+    }
 }
 
 struct TarballEntry {
@@ -377,7 +450,7 @@ fn stage_git_archive(bytes: &[u8]) -> Result<Vec<TarballEntry>, String> {
 }
 
 async fn extract_staged_tarball<H: HostCapabilities>(
-    transaction: &mut InstallTransaction<'_, H>,
+    transaction: &InstallTransaction<'_, H>,
     files: &[TarballEntry],
     directory: &str,
 ) -> Result<(), String> {
@@ -403,7 +476,7 @@ async fn extract_staged_tarball<H: HostCapabilities>(
 }
 
 async fn extract_tarball<H: HostCapabilities>(
-    transaction: &mut InstallTransaction<'_, H>,
+    transaction: &InstallTransaction<'_, H>,
     bytes: &[u8],
     directory: &str,
 ) -> Result<(), String> {
@@ -595,20 +668,67 @@ fn safe_directory_entry(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
-#[async_recursion::async_recursion(?Send)]
-async fn stage_local_directory_at<H: HostCapabilities>(
+const INSTALL_CONCURRENCY: usize = 12;
+
+// Directories that never belong in a `file:` package. `.dpm-cache` grows during an
+// install, so copying it would make every later install restage the whole tree.
+const LOCAL_DIRECTORY_SKIPPED: [&str; 3] = ["node_modules", ".dpm-cache", ".git"];
+
+// Runs `f` over `items` with at most INSTALL_CONCURRENCY calls in flight and returns
+// the results in input order. After the first error no new calls start, but calls
+// already in flight are awaited so nothing writes after this returns.
+async fn map_concurrent<T, U, E, F, Fut>(items: Vec<T>, f: F) -> Result<Vec<U>, E>
+where
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future<Output = Result<U, E>>,
+{
+    let len = items.len();
+    let mut queue = items.into_iter().enumerate();
+    let mut running = futures::stream::FuturesUnordered::new();
+    let mut results: Vec<Option<U>> = (0..len).map(|_| None).collect();
+    let mut first_error = None;
+    loop {
+        while running.len() < INSTALL_CONCURRENCY && first_error.is_none() {
+            let Some((index, item)) = queue.next() else {
+                break;
+            };
+            let future = f(item);
+            running.push(async move { (index, future.await) });
+        }
+        match futures::StreamExt::next(&mut running).await {
+            Some((index, Ok(value))) => results[index] = Some(value),
+            Some((_, Err(error))) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            None => break,
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(results.into_iter().flatten().collect()),
+    }
+}
+
+enum LocalEntry {
+    File(TarballEntry),
+    Directory { entry: TarballEntry, path: String },
+}
+
+async fn read_local_directory<H: HostCapabilities>(
     host: &H,
     source: &str,
     relative: &str,
-    files: &mut Vec<TarballEntry>,
-) -> Result<(), String> {
+) -> Result<Vec<LocalEntry>, String> {
     let mut names = host.read_dir(source).await?;
     names.sort();
+    let mut entries = Vec::new();
     for name in names {
         if !safe_directory_entry(&name) {
             return Err("local directory has an unsafe path".to_owned());
         }
-        if name == "node_modules" {
+        if LOCAL_DIRECTORY_SKIPPED.contains(&name.as_str()) {
             continue;
         }
         let path = format!("{source}/{name}");
@@ -618,23 +738,25 @@ async fn stage_local_directory_at<H: HostCapabilities>(
             format!("{relative}/{name}")
         };
         match host.stat(&path).await? {
-            FileType::File => files.push(TarballEntry {
+            FileType::File => entries.push(LocalEntry::File(TarballEntry {
                 path: entry_path,
                 contents: Some(host.read_bytes(&path).await?),
-            }),
-            FileType::Directory => {
-                files.push(TarballEntry {
-                    path: entry_path.clone(),
+            })),
+            FileType::Directory => entries.push(LocalEntry::Directory {
+                entry: TarballEntry {
+                    path: entry_path,
                     contents: None,
-                });
-                stage_local_directory_at(host, &path, &entry_path, files).await?;
-            }
+                },
+                path,
+            }),
             FileType::Symlink => return Err("local directory links are not supported".to_owned()),
         }
     }
-    Ok(())
+    Ok(entries)
 }
 
+// Walks the tree one directory level at a time. Directories within a level are read
+// concurrently, and results are joined in sorted order so the staged list is stable.
 async fn stage_local_directory<H: HostCapabilities>(
     host: &H,
     source: &str,
@@ -647,7 +769,25 @@ async fn stage_local_directory<H: HostCapabilities>(
         }
     }
     let mut files = Vec::new();
-    stage_local_directory_at(host, source, "", &mut files).await?;
+    let mut level = vec![(source.to_owned(), String::new())];
+    while !level.is_empty() {
+        let listings = map_concurrent(level, |(path, relative)| async move {
+            read_local_directory(host, &path, &relative).await
+        })
+        .await?;
+        level = Vec::new();
+        for listing in listings {
+            for item in listing {
+                match item {
+                    LocalEntry::File(entry) => files.push(entry),
+                    LocalEntry::Directory { entry, path } => {
+                        level.push((path, entry.path.clone()));
+                        files.push(entry);
+                    }
+                }
+            }
+        }
+    }
     Ok(files)
 }
 
@@ -840,23 +980,94 @@ fn resolve_tarball_url(registry: &str, tarball: &str) -> String {
     format!("{}{}", registry, tarball.trim_start_matches('/'))
 }
 
+// Packuments fetched during one install, keyed by URL. Each URL is requested once
+// even when several packages depend on the same name.
+type Packuments = RefCell<BTreeMap<String, HttpResponse>>;
+
+async fn fetch_packument<H: HostCapabilities>(
+    host: &H,
+    packuments: &Packuments,
+    url: &str,
+) -> Result<HttpResponse, String> {
+    if let Some(response) = packuments.borrow().get(url) {
+        return Ok(response.clone());
+    }
+    let response = host.fetch(url).await?;
+    packuments.borrow_mut().insert(url.to_owned(), response.clone());
+    Ok(response)
+}
+
 async fn resolve_registry_package<H: HostCapabilities>(
     host: &H,
+    packuments: &Packuments,
     registry: &str,
     fallback_registry: Option<&str>,
     name: &str,
     requested: Option<&str>,
 ) -> Result<(String, Value), String> {
     let url = format!("{registry}{}", registry_package_path(name));
-    let response = host.fetch(&url).await?;
+    let response = fetch_packument(host, packuments, &url).await?;
     if response.status == 404 {
         if let Some(fallback_registry) = fallback_registry {
             let fallback_url = format!("{fallback_registry}{}", registry_package_path(name));
-            let fallback_response = host.fetch(&fallback_url).await?;
+            let fallback_response = fetch_packument(host, packuments, &fallback_url).await?;
             return resolve_packument_response(fallback_registry, &fallback_url, fallback_response, name, requested);
         }
     }
     resolve_packument_response(registry, &url, response, name, requested)
+}
+
+// Fetches the packuments a dependency tree will need, one breadth-first level at a
+// time, so the sequential planning walk mostly finds its metadata already cached.
+// Failures are ignored here; the planning walk reports them with full context.
+async fn warm_packuments<H: HostCapabilities>(
+    host: &H,
+    packuments: &Packuments,
+    registry: &str,
+    fallback_registry: Option<&str>,
+    roots: Vec<(String, Option<String>)>,
+) {
+    let mut seen = BTreeSet::new();
+    let mut level = roots;
+    while !level.is_empty() {
+        level.retain(|(name, requested)| {
+            seen.insert(format!("{name}@{}", requested.as_deref().unwrap_or("")))
+        });
+        let results = map_concurrent(level, |(name, requested)| async move {
+            let resolved = resolve_registry_package(
+                host,
+                packuments,
+                registry,
+                fallback_registry,
+                &name,
+                requested.as_deref(),
+            )
+            .await;
+            Ok::<_, String>(
+                resolved
+                    .map(|(_, manifest)| child_requests(&manifest))
+                    .unwrap_or_default(),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        level = results.into_iter().flatten().collect();
+    }
+}
+
+fn child_requests(manifest: &Value) -> Vec<(String, Option<String>)> {
+    manifest
+        .pointer("/dependencies")
+        .and_then(Value::as_object)
+        .map(|dependencies| {
+            dependencies
+                .iter()
+                .filter_map(|(name, range)| {
+                    range.as_str().map(|range| (name.clone(), Some(range.to_owned())))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn resolve_packument_response(
@@ -941,14 +1152,11 @@ async fn root_peer_version<H: HostCapabilities>(
 }
 
 #[async_recursion::async_recursion(?Send)]
-async fn install_required_peers<H: HostCapabilities>(
-    transaction: &mut InstallTransaction<'_, H>,
+async fn plan_required_peers<H: HostCapabilities>(
+    host: &H,
     project_dir: &str,
-    registry: &str,
-    fallback_registry: Option<&str>,
+    plan: &mut InstallPlan<'_>,
     package: &Value,
-    lock: &mut Value,
-    active: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
     let Some(peers) = package.get("peerDependencies") else {
         return Ok(());
@@ -987,7 +1195,17 @@ async fn install_required_peers<H: HostCapabilities>(
         {
             continue;
         }
-        if let Some(version) = root_peer_version(transaction.host, project_dir, name, lock).await? {
+        let root_lock_path = format!("node_modules/{name}");
+        let root_version = if plan.placed.contains(&root_lock_path) {
+            plan.lock["packages"]
+                .get(&root_lock_path)
+                .and_then(|entry| entry.get("version"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            root_peer_version(host, project_dir, name, &*plan.lock).await?
+        };
+        if let Some(version) = root_version {
             let version = Version::parse(&version)
                 .map_err(|_| format!("invalid root peer version for {name}: {version}"))?;
             if !requirements.iter().any(|requirement| requirement.matches(&version)) {
@@ -998,26 +1216,15 @@ async fn install_required_peers<H: HostCapabilities>(
             continue;
         }
         let directory = format!("{project_dir}/node_modules/{name}");
-        install_package_inner(
-            transaction,
-            project_dir,
-            registry,
-            fallback_registry,
-            name,
-            Some(range),
-            &directory,
-            lock,
-            active,
-        )
-        .await?;
-        lock["packages"][format!("node_modules/{name}")]["peer"] = json!(true);
+        plan_registry_package(host, project_dir, plan, name, Some(range), &directory).await?;
+        plan.lock["packages"][root_lock_path.as_str()]["peer"] = json!(true);
     }
     Ok(())
 }
 
 #[async_recursion::async_recursion(?Send)]
 async fn write_bin_shims<H: HostCapabilities>(
-    transaction: &mut InstallTransaction<'_, H>,
+    transaction: &InstallTransaction<'_, H>,
     cwd: &str,
     name: &str,
     version: &str,
@@ -1049,49 +1256,89 @@ async fn write_bin_shims<H: HostCapabilities>(
     Ok(())
 }
 
-async fn install_package<H: HostCapabilities>(
-    transaction: &mut InstallTransaction<'_, H>,
-    project_dir: &str,
-    registry: &str,
-    fallback_registry: Option<&str>,
-    name: &str,
-    requested: Option<&str>,
-    directory: &str,
-    lock: &mut Value,
-) -> Result<(), String> {
-    let mut active = std::collections::BTreeSet::new();
-    install_package_inner(
-        transaction,
-        project_dir,
-        registry,
-        fallback_registry,
-        name,
-        requested,
-        directory,
-        lock,
-        &mut active,
-    )
-    .await
+// A package found by the planning walk. Planning only reads the host and updates the
+// in-memory lock; execution does the downloads and writes in one batch.
+struct PlannedPackage {
+    name: String,
+    version: String,
+    manifest: Value,
+    directory: String,
+    source: PlannedSource,
+}
+
+enum PlannedSource {
+    Registry {
+        tarball: String,
+        dist: Value,
+        lock_path: String,
+    },
+    Locked {
+        bytes: Rc<Vec<u8>>,
+    },
+}
+
+struct InstallPlan<'a> {
+    registry: &'a str,
+    fallback_registry: Option<&'a str>,
+    packuments: &'a Packuments,
+    lock: &'a mut Value,
+    active: BTreeSet<String>,
+    placed: BTreeSet<String>,
+    packages: Vec<PlannedPackage>,
+}
+
+impl<'a> InstallPlan<'a> {
+    fn new(
+        registry: &'a str,
+        fallback_registry: Option<&'a str>,
+        packuments: &'a Packuments,
+        lock: &'a mut Value,
+    ) -> Self {
+        Self {
+            registry,
+            fallback_registry,
+            packuments,
+            lock,
+            active: BTreeSet::new(),
+            placed: BTreeSet::new(),
+            packages: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> Vec<PlannedPackage> {
+        self.packages
+    }
+}
+
+fn lock_path_for(directory: &str) -> &str {
+    directory
+        .find("/node_modules/")
+        .map(|index| &directory[index + 1..])
+        .unwrap_or_else(|| directory.strip_prefix('/').unwrap_or(directory))
 }
 
 #[async_recursion::async_recursion(?Send)]
-async fn install_package_inner<H: HostCapabilities>(
-    transaction: &mut InstallTransaction<'_, H>,
+async fn plan_registry_package<H: HostCapabilities>(
+    host: &H,
     project_dir: &str,
-    registry: &str,
-    fallback_registry: Option<&str>,
+    plan: &mut InstallPlan<'_>,
     name: &str,
     requested: Option<&str>,
     directory: &str,
-    lock: &mut Value,
-    active: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
     let spec = requested.map_or_else(|| name.to_owned(), |range| format!("{name}@{range}"));
-    progress(transaction.host, &format!("resolving {spec}")).await;
-    let (version, package) =
-        resolve_registry_package(transaction.host, registry, fallback_registry, name, requested).await?;
+    let _ = host.status(&format!("resolving {spec}")).await;
+    let (version, package) = resolve_registry_package(
+        host,
+        plan.packuments,
+        plan.registry,
+        plan.fallback_registry,
+        name,
+        requested,
+    )
+    .await?;
     let identity = format!("{name}@{version}");
-    if !active.insert(identity.clone()) {
+    if !plan.active.insert(identity.clone()) {
         return Err(format!("dependency cycle detected: {identity}"));
     }
     let root_directory = format!("{project_dir}/node_modules/{name}");
@@ -1099,7 +1346,7 @@ async fn install_package_inner<H: HostCapabilities>(
         directory.to_owned()
     } else {
         let root_lock_path = format!("node_modules/{name}");
-        let root_version = lock["packages"]
+        let root_version = plan.lock["packages"]
             .get(&root_lock_path)
             .and_then(|entry| entry.get("version"))
             .and_then(Value::as_str);
@@ -1115,7 +1362,7 @@ async fn install_package_inner<H: HostCapabilities>(
                     .unwrap_or(false)
         });
         if compatible {
-            active.remove(&identity);
+            plan.active.remove(&identity);
             return Ok(());
         }
         directory.to_owned()
@@ -1126,45 +1373,29 @@ async fn install_package_inner<H: HostCapabilities>(
     let tarball = dist
         .pointer("/tarball")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("{name}@{version} has no tarball"))?;
-    let bytes = transaction
-        .host
-        .fetch_bytes(tarball)
-        .await
-        .map_err(|error| format!("cannot download {name}@{version}: {error}"))?;
-    progress(transaction.host, &format!("fetched {name}@{version}")).await;
-    if let Some(integrity) = dist.pointer("/integrity").and_then(Value::as_str) {
-        if !sri_matches(&bytes, integrity) {
-            return Err(format!("integrity mismatch for {name}@{version}"));
-        }
-    } else if let Some(shasum) = dist.pointer("/shasum").and_then(Value::as_str) {
-        if !legacy_sha1_matches(&bytes, shasum) {
-            return Err(format!("integrity mismatch for {name}@{version}"));
-        }
-    } else {
-        return Err(format!(
-            "registry did not provide integrity for {name}@{version}"
-        ));
+        .ok_or_else(|| format!("{name}@{version} has no tarball"))?
+        .to_owned();
+    if dist.pointer("/integrity").and_then(Value::as_str).is_none()
+        && dist.pointer("/shasum").and_then(Value::as_str).is_none()
+    {
+        return Err(format!("registry did not provide integrity for {name}@{version}"));
     }
-    let cache_integrity = dist
-        .get("integrity")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("sha1-{}", STANDARD.encode(Sha1::digest(&bytes))));
-    cache_tarball(transaction.host, project_dir, &cache_integrity, &bytes).await?;
-    transaction.host.mkdir(&directory).await?;
-    extract_tarball(transaction, &bytes, &directory).await?;
-    write_bin_shims(transaction, project_dir, name, &version, &directory, &package).await?;
-    let lock_path = directory
-        .find("/node_modules/")
-        .map(|index| &directory[index + 1..])
-        .unwrap_or_else(|| directory.strip_prefix('/').unwrap_or(&directory));
-    let integrity = dist
-        .get("integrity")
-        .cloned()
-        .unwrap_or_else(|| Value::String(cache_integrity));
-    lock["packages"][lock_path] = lock_entry(name, &version, tarball, integrity, &package);
-    install_required_peers(transaction, project_dir, registry, fallback_registry, &package, lock, active).await?;
+    let lock_path = lock_path_for(&directory).to_owned();
+    let integrity = dist.get("integrity").cloned().unwrap_or(Value::Null);
+    plan.lock["packages"][lock_path.as_str()] = lock_entry(name, &version, &tarball, integrity, &package);
+    plan.placed.insert(lock_path.clone());
+    plan.packages.push(PlannedPackage {
+        name: name.to_owned(),
+        version: version.clone(),
+        manifest: package.clone(),
+        directory: directory.clone(),
+        source: PlannedSource::Registry {
+            tarball,
+            dist: dist.clone(),
+            lock_path,
+        },
+    });
+    plan_required_peers(host, project_dir, plan, &package).await?;
     if let Some(dependencies) = package.pointer("/dependencies").and_then(Value::as_object) {
         for (dependency, range) in dependencies {
             if !valid_package_name(dependency) {
@@ -1182,29 +1413,179 @@ async fn install_package_inner<H: HostCapabilities>(
                     "unsupported dependency spec for {dependency}: {range}"
                 ));
             }
-            install_package_inner(
-                transaction,
+            plan_registry_package(
+                host,
                 project_dir,
-                registry,
-                fallback_registry,
+                plan,
                 dependency,
                 Some(range),
                 &format!("{directory}/node_modules/{dependency}"),
-                lock,
-                active,
             )
             .await?;
         }
     }
-    active.remove(&identity);
+    plan.active.remove(&identity);
     Ok(())
 }
 
-async fn progress<H: HostCapabilities>(host: &H, line: &str) {
-    let _ = host.stderr(&format!("{line}\n")).await;
+async fn install_package<H: HostCapabilities>(
+    transaction: &InstallTransaction<'_, H>,
+    project_dir: &str,
+    registry: &str,
+    fallback_registry: Option<&str>,
+    name: &str,
+    requested: Option<&str>,
+    directory: &str,
+    lock: &mut Value,
+    packuments: &Packuments,
+) -> Result<(), String> {
+    let host = transaction.host;
+    warm_packuments(
+        host,
+        packuments,
+        registry,
+        fallback_registry,
+        vec![(name.to_owned(), requested.map(str::to_owned))],
+    )
+    .await;
+    let mut plan = InstallPlan::new(registry, fallback_registry, packuments, &mut *lock);
+    plan_registry_package(host, project_dir, &mut plan, name, requested, directory).await?;
+    let packages = plan.finish();
+    let fills = execute_plan(transaction, project_dir, packages).await?;
+    apply_lock_fills(lock, fills);
+    Ok(())
 }
 
-async fn lock_package_keys<H: HostCapabilities>(host: &H, cwd: &str) -> std::collections::BTreeSet<String> {
+fn apply_lock_fills(lock: &mut Value, fills: Vec<(String, String)>) {
+    for (path, integrity) in fills {
+        lock["packages"][path.as_str()]["integrity"] = json!(integrity);
+    }
+}
+
+struct PackageJob {
+    package: PlannedPackage,
+    bytes: Rc<Vec<u8>>,
+    cache_integrity: Option<String>,
+}
+
+// Downloads each distinct tarball once, verifies it, caches it, and extracts the
+// packages concurrently. Bin shims are written afterwards in plan order so that
+// name collisions resolve the same way on every run. Returns lock integrity values
+// that are only known after download.
+async fn execute_plan<H: HostCapabilities>(
+    transaction: &InstallTransaction<'_, H>,
+    project_dir: &str,
+    packages: Vec<PlannedPackage>,
+) -> Result<Vec<(String, String)>, String> {
+    let host = transaction.host;
+    let mut downloads = BTreeMap::new();
+    for package in &packages {
+        if let PlannedSource::Registry { tarball, .. } = &package.source {
+            downloads
+                .entry(tarball.clone())
+                .or_insert_with(|| format!("{}@{}", package.name, package.version));
+        }
+    }
+    let downloads: Vec<(String, String)> = downloads.into_iter().collect();
+    let urls: Vec<String> = downloads.iter().map(|(url, _)| url.clone()).collect();
+    let fetched = map_concurrent(downloads, |(url, label)| async move {
+        let _ = host.status(&format!("fetching {label}")).await;
+        let bytes = host
+            .fetch_bytes(&url)
+            .await
+            .map_err(|error| format!("cannot download {label}: {error}"))?;
+        let _ = host.status(&format!("fetched {label}")).await;
+        Ok::<_, String>(Rc::new(bytes))
+    })
+    .await?;
+    let bytes_by_url: BTreeMap<String, Rc<Vec<u8>>> = urls.into_iter().zip(fetched).collect();
+
+    let mut lock_fills = Vec::new();
+    let mut jobs = Vec::new();
+    for package in packages {
+        let (bytes, cache_integrity) = match &package.source {
+            PlannedSource::Registry { tarball, dist, lock_path } => {
+                let label = format!("{}@{}", package.name, package.version);
+                let bytes = bytes_by_url
+                    .get(tarball)
+                    .cloned()
+                    .ok_or_else(|| format!("missing download for {label}"))?;
+                if let Some(integrity) = dist.pointer("/integrity").and_then(Value::as_str) {
+                    if !sri_matches(&bytes, integrity) {
+                        return Err(format!("integrity mismatch for {label}"));
+                    }
+                } else if let Some(shasum) = dist.pointer("/shasum").and_then(Value::as_str) {
+                    if !legacy_sha1_matches(&bytes, shasum) {
+                        return Err(format!("integrity mismatch for {label}"));
+                    }
+                }
+                let cache_integrity = dist
+                    .get("integrity")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("sha1-{}", STANDARD.encode(Sha1::digest(bytes.as_slice()))));
+                if dist.get("integrity").and_then(Value::as_str).is_none() {
+                    lock_fills.push((lock_path.clone(), cache_integrity.clone()));
+                }
+                (bytes, Some(cache_integrity))
+            }
+            PlannedSource::Locked { bytes } => (bytes.clone(), None),
+        };
+        jobs.push(PackageJob {
+            package,
+            bytes,
+            cache_integrity,
+        });
+    }
+
+    let caches: BTreeMap<String, Rc<Vec<u8>>> = jobs
+        .iter()
+        .filter_map(|job| job.cache_integrity.clone().map(|integrity| (integrity, job.bytes.clone())))
+        .collect();
+    cache_tarballs(host, project_dir, caches.into_iter().collect()).await?;
+
+    let job_refs: Vec<&PackageJob> = jobs.iter().collect();
+    map_concurrent(job_refs, |job| async move {
+        host.mkdir(&job.package.directory).await?;
+        extract_tarball(transaction, &job.bytes, &job.package.directory).await?;
+        let _ = host
+            .status(&format!("extracted {}@{}", job.package.name, job.package.version))
+            .await;
+        Ok::<(), String>(())
+    })
+    .await?;
+
+    for job in &jobs {
+        write_bin_shims(
+            transaction,
+            project_dir,
+            &job.package.name,
+            &job.package.version,
+            &job.package.directory,
+            &job.package.manifest,
+        )
+        .await?;
+    }
+    Ok(lock_fills)
+}
+
+async fn cache_tarballs<H: HostCapabilities>(
+    host: &H,
+    cwd: &str,
+    tarballs: Vec<(String, Rc<Vec<u8>>)>,
+) -> Result<(), String> {
+    if tarballs.is_empty() {
+        return Ok(());
+    }
+    host.mkdir(&format!("{}/.dpm-cache", normalized_cwd(cwd))).await?;
+    map_concurrent(tarballs, |(integrity, bytes)| async move {
+        host.atomic_write_bytes(&cache_path(cwd, &integrity), &bytes).await
+    })
+    .await?;
+    Ok(())
+}
+
+async fn lock_package_keys<H: HostCapabilities>(host: &H, cwd: &str) -> BTreeSet<String> {
     host.read(&format!("{cwd}/package-lock.json"))
         .await
         .ok()
@@ -1218,19 +1599,19 @@ async fn lock_package_keys<H: HostCapabilities>(host: &H, cwd: &str) -> std::col
 }
 
 async fn report_summary<H: HostCapabilities>(
-    host: &H,
+    batch: &BatchHost<'_, H>,
     cwd: &str,
-    before: &std::collections::BTreeSet<String>,
+    before: &BTreeSet<String>,
     frozen: bool,
 ) {
-    let after = lock_package_keys(host, cwd).await;
+    let after = lock_package_keys(batch, cwd).await;
     let added = if frozen { after.len() } else { after.difference(before).count() };
-    let line = match added {
+    let count = match added {
         0 => "up to date".to_owned(),
         1 => "added 1 package".to_owned(),
         count => format!("added {count} packages"),
     };
-    progress(host, &line).await;
+    let _ = batch.finish_status(&format!("{count}{}", batch.elapsed_label())).await;
 }
 
 fn failure(message: impl Into<String>) -> CommandResult {
@@ -1376,54 +1757,69 @@ fn frozen_lock_entry<'a>(lock: &'a Value, path: &str, name: &str) -> Result<&'a 
         .ok_or_else(|| format!("frozen lockfile divergence: missing lock entry for {name}"))
 }
 
-#[async_recursion::async_recursion(?Send)]
-async fn install_locked_package<H: HostCapabilities>(
-    transaction: &mut InstallTransaction<'_, H>,
+async fn plan_locked_packages<H: HostCapabilities>(
+    host: &H,
     cwd: &str,
     lock: &Value,
     name: &str,
     directory: &str,
-) -> Result<(), String> {
-    let lock_path = directory
-        .find("/node_modules/")
-        .map(|index| &directory[index + 1..])
-        .unwrap_or_else(|| directory.strip_prefix('/').unwrap_or(directory));
-    let entry = frozen_lock_entry(lock, lock_path, name)?;
-    let version = entry
-        .get("version")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("frozen lockfile divergence: missing version for {name}"))?;
-    let integrity = entry
-        .get("integrity")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            format!("frozen lockfile divergence: missing integrity for {name}@{version}")
-        })?;
-    let bytes = read_cached_tarball(transaction.host, cwd, integrity, name, version).await?;
-    progress(transaction.host, &format!("restored {name}@{version}")).await;
-    transaction.host.mkdir(directory).await?;
-    extract_tarball(transaction, &bytes, directory).await?;
-    let manifest: Value = serde_json::from_str(
-        &transaction
-            .host
-            .read(&format!("{directory}/package.json"))
-            .await?,
-    )
-    .map_err(|error| format!("invalid installed package manifest for {name}@{version}: {error}"))?;
-    write_bin_shims(transaction, cwd, name, version, directory, &manifest).await?;
-    if let Some(dependencies) = manifest.get("dependencies").and_then(Value::as_object) {
-        for dependency in dependencies.keys() {
-            install_locked_package(
-                transaction,
-                cwd,
-                lock,
-                dependency,
-                &format!("{directory}/node_modules/{dependency}"),
-            )
-            .await?;
+) -> Result<Vec<PlannedPackage>, String> {
+    let mut packages = Vec::new();
+    let mut frontier = vec![(name.to_owned(), directory.to_owned())];
+    while !frontier.is_empty() {
+        let wave = map_concurrent(std::mem::take(&mut frontier), |(name, directory)| async move {
+            let entry = frozen_lock_entry(lock, lock_path_for(&directory), &name)?;
+            let version = entry
+                .get("version")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("frozen lockfile divergence: missing version for {name}"))?
+                .to_owned();
+            let integrity = entry
+                .get("integrity")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    format!("frozen lockfile divergence: missing integrity for {name}@{version}")
+                })?
+                .to_owned();
+            let bytes = read_cached_tarball(host, cwd, &integrity, &name, &version).await?;
+            let files = stage_tarball(&bytes)?;
+            let contents = files
+                .iter()
+                .find(|entry| entry.path == "package.json")
+                .and_then(|entry| entry.contents.as_deref())
+                .ok_or_else(|| {
+                    format!("invalid installed package manifest for {name}@{version}: no package.json")
+                })?;
+            let manifest: Value = serde_json::from_slice(contents).map_err(|error| {
+                format!("invalid installed package manifest for {name}@{version}: {error}")
+            })?;
+            let _ = host.status(&format!("restored {name}@{version}")).await;
+            Ok::<_, String>(PlannedPackage {
+                name,
+                version,
+                manifest,
+                directory,
+                source: PlannedSource::Locked {
+                    bytes: Rc::new(bytes),
+                },
+            })
+        })
+        .await?;
+        let mut next = Vec::new();
+        for package in &wave {
+            if let Some(dependencies) = package.manifest.get("dependencies").and_then(Value::as_object) {
+                for dependency in dependencies.keys() {
+                    next.push((
+                        dependency.clone(),
+                        format!("{}/node_modules/{dependency}", package.directory),
+                    ));
+                }
+            }
         }
+        frontier = next;
+        packages.extend(wave);
     }
-    Ok(())
+    Ok(packages)
 }
 
 async fn install_from_lock<H: HostCapabilities>(
@@ -1496,14 +1892,19 @@ async fn install_from_lock<H: HostCapabilities>(
             "frozen lockfile divergence: {name}@{version} does not satisfy the manifest"
         ));
     }
-    let mut transaction = InstallTransaction::new(host);
-    let result = install_locked_package(
-        &mut transaction,
-        cwd,
-        &lock,
-        name,
-        &format!("{cwd}/node_modules/{name}"),
-    )
+    let transaction = InstallTransaction::new(host);
+    let result: Result<(), String> = async {
+        let packages = plan_locked_packages(
+            host,
+            cwd,
+            &lock,
+            name,
+            &format!("{cwd}/node_modules/{name}"),
+        )
+        .await?;
+        execute_plan(&transaction, cwd, packages).await?;
+        Ok(())
+    }
     .await;
     if let Err(error) = result {
         transaction.rollback().await;
@@ -1559,6 +1960,7 @@ async fn install_one<H: HostCapabilities>(
             "invalid {manifest_path}: dependencies must be an object"
         ));
     }
+    let packuments = Packuments::default();
     let (_, requested) = package_request(request);
     let (name, version, package) = if let Some(root) = &root_package {
         (
@@ -1581,7 +1983,7 @@ async fn install_one<H: HostCapabilities>(
                 Err(error) => return failure(error),
             }
         } else {
-            match resolve_registry_package(host, registry, fallback_registry, name, requested).await {
+            match resolve_registry_package(host, &packuments, registry, fallback_registry, name, requested).await {
                 Ok((version, package)) => (name.to_owned(), version, package),
                 Err(error) => return failure(error),
             }
@@ -1638,12 +2040,12 @@ async fn install_one<H: HostCapabilities>(
             "registry did not provide integrity for {name}@{version}"
         ));
     }
-    let mut transaction = InstallTransaction::new(host);
+    let transaction = InstallTransaction::new(host);
     let result: Result<Option<String>, String> = async {
         if let Some(root) = &root_package {
             let tarball = &root.tarball;
             transaction.host.mkdir(&package_dir).await?;
-            extract_staged_tarball(&mut transaction, &tarball.files, &package_dir).await?;
+            extract_staged_tarball(&transaction, &tarball.files, &package_dir).await?;
             let mut entry = lock_entry(
                 &name,
                 &version,
@@ -1658,18 +2060,7 @@ async fn install_one<H: HostCapabilities>(
                 entry["workspace"] = json!(true);
             }
             lock["packages"][format!("node_modules/{name}")] = entry;
-            let mut active = std::collections::BTreeSet::new();
-            active.insert(format!("{name}@{version}"));
-            install_required_peers(
-                &mut transaction,
-                cwd,
-                registry,
-                fallback_registry,
-                &tarball.manifest,
-                &mut lock,
-                &mut active,
-            )
-            .await?;
+            let mut dependencies = Vec::new();
             for (dependency, range) in &tarball.dependencies {
                 if !valid_package_name(dependency) {
                     return Err(format!("invalid dependency name: {dependency}"));
@@ -1684,21 +2075,46 @@ async fn install_one<H: HostCapabilities>(
                 {
                     return Err(format!("unsupported dependency spec for {dependency}: {range}"));
                 }
-                install_package_inner(
-                    &mut transaction,
-                    cwd,
-                    registry,
-                    fallback_registry,
-                    dependency,
-                    Some(range),
-                    &format!("{package_dir}/node_modules/{dependency}"),
-                    &mut lock,
-                    &mut active,
-                )
-                .await?;
+                dependencies.push((dependency.clone(), range.to_owned()));
             }
+            let seeds: Vec<(String, Option<String>)> = dependencies
+                .iter()
+                .map(|(dependency, range)| (dependency.clone(), Some(range.clone())))
+                .collect();
+            warm_packuments(transaction.host, &packuments, registry, fallback_registry, seeds).await;
+            let packages = {
+                let mut plan = InstallPlan::new(registry, fallback_registry, &packuments, &mut lock);
+                plan.active.insert(format!("{name}@{version}"));
+                plan.placed.insert(format!("node_modules/{name}"));
+                plan_required_peers(transaction.host, cwd, &mut plan, &tarball.manifest).await?;
+                for (dependency, range) in &dependencies {
+                    plan_registry_package(
+                        transaction.host,
+                        cwd,
+                        &mut plan,
+                        dependency,
+                        Some(range.as_str()),
+                        &format!("{package_dir}/node_modules/{dependency}"),
+                    )
+                    .await?;
+                }
+                plan.finish()
+            };
+            let fills = execute_plan(&transaction, cwd, packages).await?;
+            apply_lock_fills(&mut lock, fills);
         } else {
-            install_package(&mut transaction, cwd, registry, fallback_registry, &name, Some(&version), &package_dir, &mut lock).await?;
+            install_package(
+                &transaction,
+                cwd,
+                registry,
+                fallback_registry,
+                &name,
+                Some(&version),
+                &package_dir,
+                &mut lock,
+                &packuments,
+            )
+            .await?;
         }
         let installed_manifest: Value = match host.read(&format!("{package_dir}/package.json")).await {
             Ok(contents) => serde_json::from_str(&contents).unwrap_or_else(|_| package.clone()),
@@ -1706,7 +2122,7 @@ async fn install_one<H: HostCapabilities>(
         };
         let scripts_warning = installed_manifest.pointer("/scripts").and_then(Value::as_object).is_some_and(|scripts| !scripts.is_empty())
             .then(|| format!("dpm npm: lifecycle scripts for {name}@{version} were not run (scripts are disabled)\n"));
-        write_bin_shims(&mut transaction, cwd, &name, &version, &package_dir, &installed_manifest).await?;
+        write_bin_shims(&transaction, cwd, &name, &version, &package_dir, &installed_manifest).await?;
         let writes = vec![
             (manifest_path, serde_json::to_string_pretty(&manifest).unwrap() + "\n"),
             (lock_path, serde_json::to_string_pretty(&lock).unwrap() + "\n"),
@@ -1765,6 +2181,7 @@ async fn install_many<H: HostCapabilities>(
             install_one(&batch, cwd, registry, fallback_registry, request, false).await
         };
         if result.status != 0 {
+            batch.clear_status().await;
             batch.rollback().await;
             return result;
         }
@@ -1772,7 +2189,7 @@ async fn install_many<H: HostCapabilities>(
         stderr.push_str(&result.stderr);
     }
 
-    report_summary(host, cwd, &before, frozen).await;
+    report_summary(&batch, cwd, &before, frozen).await;
     CommandResult { status: 0, stdout, stderr, plan: None }
 }
 
@@ -1838,6 +2255,7 @@ async fn install_project<H: HostCapabilities>(
     let mut stderr = String::new();
     for (name, range) in &dependencies {
         if !valid_package_name(name) {
+            batch.clear_status().await;
             batch.rollback().await;
             return failure(format!("invalid package name: {name}"));
         }
@@ -1857,13 +2275,14 @@ async fn install_project<H: HostCapabilities>(
             install_one(&batch, cwd, registry, fallback_registry, &spec, true).await
         };
         if result.status != 0 {
+            batch.clear_status().await;
             batch.rollback().await;
             return result;
         }
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
     }
-    report_summary(host, cwd, &before, frozen).await;
+    report_summary(&batch, cwd, &before, frozen).await;
     CommandResult { status: 0, stdout, stderr, plan: None }
 }
 
@@ -2545,10 +2964,10 @@ mod tests {
             ])),
             bytes: RefCell::new(BTreeMap::new()),
         };
-        let mut transaction = InstallTransaction::new(&host);
+        let transaction = InstallTransaction::new(&host);
 
         futures::executor::block_on(extract_tarball(
-            &mut transaction,
+            &transaction,
             &tarball(&[("dist/commonjs/mkdir.js.map", "{}")]),
             "/project/node_modules/tar",
         ))
@@ -2713,16 +3132,187 @@ mod tests {
         assert_eq!(result.stderr, "");
         assert_eq!(result.stdout, "installed parent@1.0.0\n");
         let progress = host.progress.borrow();
-        assert_eq!(
-            *progress,
-            [
-                "resolving parent@1.0.0\n",
-                "fetched parent@1.0.0\n",
-                "resolving child@^1.0.0\n",
-                "fetched child@1.0.0\n",
-                "added 2 packages\n",
-            ]
+        assert!(progress.len() > 1);
+        assert!(progress.iter().all(|line| line.starts_with('\r')));
+        let (last, status_lines) = progress.split_last().unwrap();
+        assert!(last.trim_start_matches('\r').trim_end().ends_with("added 2 packages"), "{last:?}");
+        assert!(last.ends_with('\n'));
+        for line in status_lines {
+            assert!(!line.contains('\n'));
+            assert!(line.starts_with("\r[ ") && line.contains("] reify: "), "{line:?}");
+        }
+        assert!(progress.iter().any(|line| line.contains("reify: fetched child@1.0.0")));
+    }
+
+    struct YieldOnce(bool);
+
+    impl std::future::Future for YieldOnce {
+        type Output = ();
+
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            if self.0 {
+                return std::task::Poll::Ready(());
+            }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+
+    struct FanoutHost {
+        files: RefCell<BTreeMap<String, String>>,
+        packuments: BTreeMap<String, String>,
+        tarballs: BTreeMap<String, Vec<u8>>,
+        in_flight: std::cell::Cell<usize>,
+        max_in_flight: std::cell::Cell<usize>,
+        downloads: RefCell<BTreeMap<String, usize>>,
+    }
+
+    #[async_trait(?Send)]
+    impl HostCapabilities for FanoutHost {
+        async fn read(&self, path: &str) -> Result<String, String> {
+            self.files
+                .borrow()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| "missing".to_owned())
+        }
+        async fn atomic_write(&self, path: &str, content: &str) -> Result<(), String> {
+            self.files
+                .borrow_mut()
+                .insert(path.to_owned(), content.to_owned());
+            Ok(())
+        }
+        async fn remove(&self, path: &str) -> Result<(), String> {
+            self.files.borrow_mut().remove(path);
+            Ok(())
+        }
+        async fn exists(&self, path: &str) -> Result<bool, String> {
+            Ok(self.files.borrow().contains_key(path))
+        }
+        async fn mkdir(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn fetch(&self, url: &str) -> Result<HttpResponse, String> {
+            let name = url.rsplit('/').next().unwrap_or_default();
+            Ok(HttpResponse {
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: BTreeMap::new(),
+                body: self
+                    .packuments
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| "missing packument".to_owned())?,
+            })
+        }
+        async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+            *self.downloads.borrow_mut().entry(url.to_owned()).or_insert(0) += 1;
+            self.in_flight.set(self.in_flight.get() + 1);
+            self.max_in_flight
+                .set(self.max_in_flight.get().max(self.in_flight.get()));
+            YieldOnce(false).await;
+            self.in_flight.set(self.in_flight.get() - 1);
+            self.tarballs
+                .get(url)
+                .cloned()
+                .ok_or_else(|| "missing tarball".to_owned())
+        }
+        async fn atomic_write_bytes(&self, path: &str, content: &[u8]) -> Result<(), String> {
+            self.files.borrow_mut().insert(
+                path.to_owned(),
+                String::from_utf8(content.to_vec()).unwrap(),
+            );
+            Ok(())
+        }
+        async fn stdout(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stderr(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn overlapping_downloads_run_concurrently_and_each_tarball_is_fetched_once() {
+        let names: Vec<String> = (0..16).map(|index| format!("pkg{index}")).collect();
+        let mut dependencies = serde_json::Map::new();
+        let mut packuments = BTreeMap::new();
+        let mut tarballs = BTreeMap::new();
+        for name in &names {
+            let body = format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+            let tarball_bytes = tarball(&[("package.json", body.as_str())]);
+            dependencies.insert(name.clone(), json!("1.0.0"));
+            packuments.insert(
+                name.clone(),
+                json!({
+                    "dist-tags": { "latest": "1.0.0" },
+                    "versions": { "1.0.0": {
+                        "name": name,
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": format!("https://registry.test/{name}.tgz"),
+                            "shasum": format!("{:x}", Sha1::digest(&tarball_bytes)),
+                        },
+                    }},
+                })
+                .to_string(),
+            );
+            tarballs.insert(format!("https://registry.test/{name}.tgz"), tarball_bytes);
+        }
+        let root_body = r#"{"name":"root","version":"1.0.0"}"#;
+        let root_tarball = tarball(&[("package.json", root_body)]);
+        packuments.insert(
+            "root".to_owned(),
+            json!({
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": { "1.0.0": {
+                    "name": "root",
+                    "version": "1.0.0",
+                    "dependencies": dependencies,
+                    "dist": {
+                        "tarball": "https://registry.test/root.tgz",
+                        "shasum": format!("{:x}", Sha1::digest(&root_tarball)),
+                    },
+                }},
+            })
+            .to_string(),
         );
+        tarballs.insert("https://registry.test/root.tgz".to_owned(), root_tarball);
+        let host = FanoutHost {
+            files: RefCell::new(BTreeMap::from([(
+                "/project/package.json".to_owned(),
+                r#"{"name":"app"}"#.to_owned(),
+            )])),
+            packuments,
+            tarballs,
+            in_flight: std::cell::Cell::new(0),
+            max_in_flight: std::cell::Cell::new(0),
+            downloads: RefCell::new(BTreeMap::new()),
+        };
+
+        let result = futures::executor::block_on(npm_command(
+            &["install".to_owned(), "root".to_owned()],
+            &host,
+            "/project",
+        ));
+
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        let max = host.max_in_flight.get();
+        assert!(max > 1 && max <= INSTALL_CONCURRENCY, "max in flight was {max}");
+        let downloads = host.downloads.borrow();
+        assert_eq!(downloads.len(), names.len() + 1);
+        assert!(downloads.values().all(|count| *count == 1));
+        assert!(host
+            .files
+            .borrow()
+            .contains_key("/project/node_modules/root/package.json"));
+        for name in &names {
+            assert!(host
+                .files
+                .borrow()
+                .contains_key(&format!("/project/node_modules/root/node_modules/{name}/package.json")));
+        }
     }
 
     fn tar_link(kind: u8) -> Vec<u8> {
@@ -2748,9 +3338,9 @@ mod tests {
                 writes: RefCell::new(Vec::new()),
                 fetches: RefCell::new(Vec::new()),
             };
-            let mut transaction = InstallTransaction::new(&host);
+            let transaction = InstallTransaction::new(&host);
             let error = futures::executor::block_on(extract_tarball(
-                &mut transaction,
+                &transaction,
                 &tar_link(kind),
                 "/project/node_modules/pkg",
             ))

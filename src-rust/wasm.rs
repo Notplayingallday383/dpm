@@ -37,6 +37,10 @@ fn js_error(error: JsValue) -> String {
 
 #[async_trait(?Send)]
 impl crate::HostCapabilities for JsHost {
+    fn now_ms(&self) -> Option<f64> {
+        Some(js_sys::Date::now())
+    }
+
     async fn read(&self, path: &str) -> Result<String, String> {
         self.call("read", &[JsValue::from_str(path)])
             .await?
